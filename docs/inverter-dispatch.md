@@ -70,6 +70,21 @@ as developing, not final.
 
 ## 4. How this prototype implements it, step by step
 
+### Workflow diagram
+
+```mermaid
+flowchart LR
+    A["AEMO NEM\n5-min price (RRP)"] --> B["Battery decision\ncharge ≤ $30 / discharge ≥ $300 / else idle"]
+    B --> C["10 bid bands\n-$1,000 to $20,300/MWh"]
+    C --> D["Inverter dispatch\nclamp to 50 MW, then curtail"]
+    D --> E["Grid (AC)\nactual MW delivered"]
+    E --> F["Revenue\nat 5-min RRP"]
+    F --> G["Update SoC\n10–90 MWh, 90% efficiency"]
+    G --> A
+```
+
+In words: price → battery decision → bid bands → inverter dispatch → grid → revenue → update state of charge, then repeat for the next 5-minute interval.
+
 File: `battery_bidding.py`. Stdlib only, no live data.
 
 Step 1 — Price in.
