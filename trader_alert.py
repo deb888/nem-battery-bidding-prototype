@@ -1,25 +1,44 @@
 """
-Trader alert from the InfoServer table — inverter cap breach.
+Trader alert from AEMO's Electricity Data Model (MMSDM) — not an
+invented InfoServer table.
 
-Simple, stdlib-only. No live AEMO connection, no real bidding.
+This follows the actual MMS tables in AEMO's Electricity Data Model
+Report, published on NEMWEB. There is no "expected_cap_mw" column
+in MMS. The cap is expressed like this:
 
-Idea in one line:
-  InfoServer says what cap the inverter is expected to run at.
-  If the actual inverter output is now greater than that cap,
-  raise an alert so the trader knows to control the output and
-  send a rebid to the market.
+  DISPATCHLOAD.SEMIDISPATCHCAP
+      NUMBER(3,0), boolean flag: 1 = the dispatch target is capped.
+  DISPATCHLOAD.TOTALCLEARED
+      NUMBER(15,5), target MW for end of period — the capped target.
+  DISPATCHLOAD.AVAILABILITY
+      NUMBER(15,5), bid energy availability MW — what the unit could
+      do if it was not capped. Curtailment = AVAILABILITY - TOTALCLEARED
+      when SEMIDISPATCHCAP = 1.
+  DISPATCH_UNIT_SCADA.SCADAVALUE
+      NUMBER(16,6), instantaneous MW from SCADA at the start of the
+      dispatch interval — what the inverter is actually doing now.
+  DISPATCHPRICE.RRP
+      Regional Reference Price, $/MWh, for the region and interval.
+  BIDDAYOFFER_D.PRICEBAND1..PRICEBAND10
+      10 price bands, locked 12:30 day before.
+  BIDPEROFFER_D.BANDAVAIL1..BANDAVAIL10
+      per-interval band availability — the volumes a rebid changes.
+
+Alert rule, in MMS terms:
+  if SEMIDISPATCHCAP = 1 and SCADAVALUE > TOTALCLEARED:
+      breach. Excess = SCADAVALUE - TOTALCLEARED.
+      Trader action: control the inverter down to TOTALCLEARED,
+      and send a rebid (BIDPEROFFER_D) reducing offered volume to
+      TOTALCLEARED before gate closure.
+
+Join key for every table: SETTLEMENTDATE + DUID.
+DISPATCHPRICE joins on SETTLEMENTDATE + REGIONID (VIC1 here).
 
 Run:  python3 trader_alert.py
 Test: python3 -m unittest test_trader_alert -v
 
-InfoServer table columns (CSV):
-  interval, duid, expected_cap_mw, actual_mw, price_aud_per_mwh
-
-  interval            5-minute interval number, 0-287
-  duid                Dispatchable Unit Identifier, e.g. BATT1
-  expected_cap_mw     cap the InfoServer expects for this interval
-  actual_mw           inverter output now (MW, discharge is positive)
-  price_aud_per_mwh   RRP for the interval, for the alert message
+Sample files in data/ use the exact MMS column names above.
+They are samples, not real AEMO data.
 """
 
 import csv
@@ -27,73 +46,128 @@ from dataclasses import dataclass
 
 
 @dataclass
-class InfoServerRow:
-    interval: int
+class MMSRow:
+    """One 5-minute interval for one DUID, joined across MMS tables."""
+    settlementdate: str  # e.g. "2026-11-30 17:05:00", NEM time
     duid: str
-    expected_cap_mw: float
-    actual_mw: float
-    price_aud_per_mwh: float = 0.0
+    regionid: str = "VIC1"
+    semidispatchcap: int = 0  # DISPATCHLOAD.SEMIDISPATCHCAP, 0 or 1
+    availability_mw: float = 0.0  # DISPATCHLOAD.AVAILABILITY
+    totalcleared_mw: float = 0.0  # DISPATCHLOAD.TOTALCLEARED
+    scadavalue_mw: float = 0.0  # DISPATCH_UNIT_SCADA.SCADAVALUE
+    rrp: float = 0.0  # DISPATCHPRICE.RRP
 
 
-def load_info_server_table(path):
-    """Read an InfoServer CSV table into a list of InfoServerRow."""
-    rows = []
+def _read_csv(path):
     with open(path, newline="") as f:
-        for row in csv.DictReader(f):
-            rows.append(InfoServerRow(
-                interval=int(row["interval"]),
-                duid=row["duid"],
-                expected_cap_mw=float(row["expected_cap_mw"]),
-                actual_mw=float(row["actual_mw"]),
-                price_aud_per_mwh=float(row.get("price_aud_per_mwh") or 0.0),
-            ))
+        return list(csv.DictReader(f))
+
+
+def load_mms_dispatchload(path):
+    """DISPATCHLOAD: SETTLEMENTDATE, DUID, TOTALCLEARED, AVAILABILITY,
+    SEMIDISPATCHCAP. Keyed by (SETTLEMENTDATE, DUID)."""
+    rows = {}
+    for row in _read_csv(path):
+        key = (row["SETTLEMENTDATE"], row["DUID"])
+        rows[key] = {
+            "semidispatchcap": int(row["SEMIDISPATCHCAP"]),
+            "availability_mw": float(row["AVAILABILITY"]),
+            "totalcleared_mw": float(row["TOTALCLEARED"]),
+        }
+    return rows
+
+
+def load_mms_scada(path):
+    """DISPATCH_UNIT_SCADA: SETTLEMENTDATE, DUID, SCADAVALUE."""
+    rows = {}
+    for row in _read_csv(path):
+        rows[(row["SETTLEMENTDATE"], row["DUID"])] = float(row["SCADAVALUE"])
+    return rows
+
+
+def load_mms_price(path):
+    """DISPATCHPRICE: SETTLEMENTDATE, REGIONID, RRP."""
+    rows = {}
+    for row in _read_csv(path):
+        rows[(row["SETTLEMENTDATE"], row["REGIONID"])] = float(row["RRP"])
+    return rows
+
+
+def join_mms_rows(dispatchload_path, scada_path, price_path, regionid="VIC1"):
+    """Join the three MMS tables on SETTLEMENTDATE / DUID / REGIONID."""
+    dispatchload = load_mms_dispatchload(dispatchload_path)
+    scada = load_mms_scada(scada_path)
+    prices = load_mms_price(price_path)
+    rows = []
+    for (settlementdate, duid), d in sorted(dispatchload.items()):
+        rows.append(MMSRow(
+            settlementdate=settlementdate,
+            duid=duid,
+            regionid=regionid,
+            semidispatchcap=d["semidispatchcap"],
+            availability_mw=d["availability_mw"],
+            totalcleared_mw=d["totalcleared_mw"],
+            scadavalue_mw=scada.get((settlementdate, duid), 0.0),
+            rrp=prices.get((settlementdate, regionid), 0.0),
+        ))
     return rows
 
 
 def check_inverter_cap(row):
-    """Check one InfoServer row. Return an alert dict.
+    """Check one MMS row. Return an alert dict.
 
-    Alert only when actual is greater than the expected cap.
-    Equal to the cap is OK — the inverter is at its limit, not over it.
+    Breach only when the target is capped (SEMIDISPATCHCAP = 1) and
+    the actual SCADA output is above the capped target TOTALCLEARED.
+    SCADAVALUE == TOTALCLEARED is OK — at the cap, not over it.
     """
-    excess_mw = round(row.actual_mw - row.expected_cap_mw, 2)
-    if row.actual_mw > row.expected_cap_mw:
+    excess_mw = round(row.scadavalue_mw - row.totalcleared_mw, 2)
+    curtailment_mw = round(row.availability_mw - row.totalcleared_mw, 2)
+    if row.semidispatchcap == 1 and row.scadavalue_mw > row.totalcleared_mw:
         return {
             "alert": True,
             "level": "BREACH",
-            "interval": row.interval,
+            "settlementdate": row.settlementdate,
             "duid": row.duid,
-            "expected_cap_mw": row.expected_cap_mw,
-            "actual_mw": row.actual_mw,
+            "regionid": row.regionid,
+            "semidispatchcap": row.semidispatchcap,
+            "availability_mw": row.availability_mw,
+            "totalcleared_mw": row.totalcleared_mw,
+            "scadavalue_mw": row.scadavalue_mw,
             "excess_mw": excess_mw,
-            "price_aud_per_mwh": row.price_aud_per_mwh,
+            "curtailment_mw": curtailment_mw,
+            "rrp": row.rrp,
             "message": (
-                f"[{row.duid} interval {row.interval}] Inverter cap breach: "
-                f"actual {row.actual_mw} MW > expected cap "
-                f"{row.expected_cap_mw} MW by {excess_mw} MW "
-                f"at ${row.price_aud_per_mwh:.0f}/MWh."
+                f"[{row.duid} {row.settlementdate}] Inverter cap breach: "
+                f"SEMIDISPATCHCAP=1, SCADAVALUE {row.scadavalue_mw} MW > "
+                f"TOTALCLEARED {row.totalcleared_mw} MW by {excess_mw} MW "
+                f"at ${row.rrp:.0f}/MWh."
             ),
-            # What the trader does next:
-            "action": "Control the inverter down to the expected cap.",
-            "rebid_mw": row.expected_cap_mw,
+            "action": "Control the inverter down to TOTALCLEARED.",
+            "rebid_mw": row.totalcleared_mw,
             "rebid": (
-                f"Send a rebid for {row.duid}: reduce offered volume to "
-                f"{row.expected_cap_mw} MW before gate closure."
+                f"Send a rebid for {row.duid} (BIDPEROFFER_D): reduce "
+                f"offered volume to {row.totalcleared_mw} MW before "
+                f"gate closure."
             ),
         }
     return {
         "alert": False,
         "level": "OK",
-        "interval": row.interval,
+        "settlementdate": row.settlementdate,
         "duid": row.duid,
-        "expected_cap_mw": row.expected_cap_mw,
-        "actual_mw": row.actual_mw,
+        "regionid": row.regionid,
+        "semidispatchcap": row.semidispatchcap,
+        "availability_mw": row.availability_mw,
+        "totalcleared_mw": row.totalcleared_mw,
+        "scadavalue_mw": row.scadavalue_mw,
         "excess_mw": excess_mw,
-        "price_aud_per_mwh": row.price_aud_per_mwh,
+        "curtailment_mw": curtailment_mw,
+        "rrp": row.rrp,
         "message": (
-            f"[{row.duid} interval {row.interval}] OK: actual "
-            f"{row.actual_mw} MW within expected cap "
-            f"{row.expected_cap_mw} MW."
+            f"[{row.duid} {row.settlementdate}] OK: SCADAVALUE "
+            f"{row.scadavalue_mw} MW within TOTALCLEARED "
+            f"{row.totalcleared_mw} MW (SEMIDISPATCHCAP="
+            f"{row.semidispatchcap})."
         ),
         "action": "No action.",
         "rebid_mw": None,
@@ -101,31 +175,35 @@ def check_inverter_cap(row):
     }
 
 
+# Backwards-compatible name for the MMS check.
+check_mms_cap = check_inverter_cap
+
+
 def check_table(rows):
     """Check every row. Return only the alerts (breaches)."""
-    return [check_inverter_cap(row) for row in rows if check_inverter_cap(row)["alert"]]
+    return [r for r in (check_inverter_cap(row) for row in rows) if r["alert"]]
 
 
 def sample_table():
-    """A small sample InfoServer table, matching the prototype battery.
-
-    Interval 204 is the evening peak: battery wants to discharge 50 MW,
-    but InfoServer expects the inverter capped at 25 MW.
-    """
+    """Sample MMS rows, matching data/mms_*_sample.csv."""
     return [
-        InfoServerRow(100, "BATT1", 50.0, 20.0, 20.0),
-        InfoServerRow(204, "BATT1", 25.0, 50.0, 450.0),
-        InfoServerRow(205, "BATT1", 25.0, 25.0, 450.0),
-        InfoServerRow(206, "BATT1", 40.0, 50.0, 450.0),
+        MMSRow("2026-11-30 17:00:00", "BATT1", "VIC1", 0, 50.0, 50.0, 20.0, 20.0),
+        MMSRow("2026-11-30 17:05:00", "BATT1", "VIC1", 1, 50.0, 25.0, 50.0, 450.0),
+        MMSRow("2026-11-30 17:10:00", "BATT1", "VIC1", 1, 50.0, 25.0, 25.0, 450.0),
+        MMSRow("2026-11-30 17:15:00", "BATT1", "VIC1", 1, 50.0, 40.0, 50.0, 450.0),
     ]
 
 
 def main():
-    print("Trader alert — InfoServer inverter cap check")
-    print("Table: data/info_server_sample.csv")
+    print("Trader alert — AEMO Electricity Data Model (MMSDM)")
+    print("Tables: DISPATCHLOAD + DISPATCH_UNIT_SCADA + DISPATCHPRICE")
     print()
     try:
-        rows = load_info_server_table("data/info_server_sample.csv")
+        rows = join_mms_rows(
+            "data/mms_dispatchload_sample.csv",
+            "data/mms_dispatch_unit_scada_sample.csv",
+            "data/mms_dispatchprice_sample.csv",
+        )
     except FileNotFoundError:
         rows = sample_table()
     alerts = check_table(rows)
@@ -138,7 +216,7 @@ def main():
             print(f"  {alert['action']}")
             print(f"  {alert['rebid']}")
     else:
-        print("No alerts — all inverter output within expected caps.")
+        print("No alerts — all SCADA output within capped targets.")
 
 
 if __name__ == "__main__":

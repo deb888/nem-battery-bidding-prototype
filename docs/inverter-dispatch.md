@@ -142,38 +142,47 @@ Those are the next steps if you take this to market.
 6. Get market advice before bidding for real. This prototype is for
    learning and demonstration only.
 
-## 7. Trader alert — InfoServer inverter cap
+## 7. Trader alert — AEMO Electricity Data Model (MMSDM)
 
-File: `trader_alert.py`. Table: `data/info_server_sample.csv`.
+File: `trader_alert.py`. Full table reference:
+`docs/mms-data-model.md`. This follows the actual MMS tables, not
+an invented InfoServer table — there is no `expected_cap_mw`
+column in MMS.
 
 How to place it in the workflow:
 
-1. **InfoServer table in.** Each row is one 5-minute interval for one
-   DUID: `interval, duid, expected_cap_mw, actual_mw, price_aud_per_mwh`.
-   `expected_cap_mw` is the cap the InfoServer expects the inverter
-   to run at. `actual_mw` is what the inverter is doing now.
-2. **Compare.** `check_inverter_cap(row)` does one check:
-   `actual_mw > expected_cap_mw` → breach. Equal is OK.
+1. **MMS tables in.** Join on `SETTLEMENTDATE` + `DUID`:
+   - `DISPATCHLOAD` — `TOTALCLEARED` (capped target MW),
+     `AVAILABILITY` (what it could do uncapped),
+     `SEMIDISPATCHCAP` (1 = target is capped, a flag, not MW).
+   - `DISPATCH_UNIT_SCADA` — `SCADAVALUE` (actual MW now).
+   - `DISPATCHPRICE` — `RRP` (by `REGIONID`, e.g. VIC1).
+2. **Compare.** Breach only if `SEMIDISPATCHCAP = 1` and
+   `SCADAVALUE > TOTALCLEARED`. Excess = `SCADAVALUE - TOTALCLEARED`.
+   Curtailment = `AVAILABILITY - TOTALCLEARED`. Equal to the cap is OK.
 3. **Alert the trader.** On a breach, the alert says the DUID,
-   interval, expected cap, actual MW, excess MW, and price, e.g.
-   interval 204, BATT1: expected 25 MW, actual 50 MW, excess 25 MW
-   at $450/MWh.
-4. **Control it.** Trader action: bring the inverter down to the
-   expected cap — in this example, 50 MW → 25 MW.
-5. **Rebid to the market.** Send a rebid for that DUID, reducing the
-   offered volume to the capped MW, before gate closure (about
-   20 seconds before the interval). The rebid needs a genuine reason
-   — here, the inverter cap / network limit.
-6. **No breach, no alert.** If actual is within the cap, nothing is
-   sent. The trader only sees breaches.
+   SETTLEMENTDATE, SEMIDISPATCHCAP, TOTALCLEARED, SCADAVALUE,
+   excess MW, and RRP, e.g. 2026-11-30 17:05, BATT1:
+   SEMIDISPATCHCAP=1, TOTALCLEARED 25 MW, SCADAVALUE 50 MW,
+   excess 25 MW at $450/MWh.
+4. **Control it.** Trader action: bring the inverter down to
+   TOTALCLEARED — in this example, 50 MW → 25 MW.
+5. **Rebid to the market.** Send a rebid for that DUID in
+   `BIDPEROFFER_D` (`BANDAVAIL1..10`), reducing the offered volume
+   to TOTALCLEARED, before gate closure (about 20 seconds before
+   the interval). Price bands in `BIDDAYOFFER_D` (`PRICEBAND1..10`)
+   are locked at 12:30 the day before and are not rebid.
+6. **No breach, no alert.** If SCADAVALUE is within TOTALCLEARED,
+   or SEMIDISPATCHCAP = 0, nothing is sent.
 
 ```mermaid
 flowchart LR
-    A["InfoServer table\nexpected_cap_mw"] --> B["Compare\nactual_mw > expected_cap_mw?"]
-    B -->|No| C["OK\nno action"]
-    B -->|Yes| D["Trader alert\nBREACH, excess MW"]
-    D --> E["Control inverter\ndown to expected cap"]
-    E --> F["Rebid to market\nat capped MW, before gate closure"]
+    A["MMS: DISPATCHLOAD\nTOTALCLEARED + SEMIDISPATCHCAP"] --> B["Compare\nSCADAVALUE > TOTALCLEARED?"]
+    C["MMS: DISPATCH_UNIT_SCADA\nSCADAVALUE"] --> B
+    B -->|No| D["OK\nno action"]
+    B -->|Yes, cap = 1| E["Trader alert\nBREACH, excess MW"]
+    E --> F["Control inverter\ndown to TOTALCLEARED"]
+    F --> G["Rebid: BIDPEROFFER_D\nat TOTALCLEARED, before gate closure"]
 ```
 
 This prototype only raises the alert and prints the rebid. It does

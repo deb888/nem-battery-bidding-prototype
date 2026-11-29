@@ -32,24 +32,33 @@ python3 -m unittest test_battery_bidding test_trader_alert -v
 
 No dependencies. Python 3.11+.
 
-## Trader alert — InfoServer inverter cap
+## Trader alert — AEMO Electricity Data Model (MMSDM)
 
-`trader_alert.py` reads an InfoServer table
-(`data/info_server_sample.csv`) with the expected inverter cap for
-each interval. If actual inverter output is greater than that cap,
-it raises an alert: control the inverter down to the cap and send a
-rebid to the market at the capped volume, before gate closure.
-Equal to the cap is OK, no alert.
+`trader_alert.py` follows the actual MMS tables, see
+[docs/mms-data-model.md](docs/mms-data-model.md). No invented
+`expected_cap_mw` column.
 
-Example: interval 204, expected cap 25 MW, actual 50 MW → breach
-by 25 MW at $450/MWh → rebid at 25 MW.
+It joins `DISPATCHLOAD` (TOTALCLEARED, AVAILABILITY,
+SEMIDISPATCHCAP), `DISPATCH_UNIT_SCADA` (SCADAVALUE) and
+`DISPATCHPRICE` (RRP) on SETTLEMENTDATE + DUID. If
+SEMIDISPATCHCAP = 1 and SCADAVALUE > TOTALCLEARED, it raises an
+alert: control the inverter down to TOTALCLEARED and send a rebid
+(BIDPEROFFER_D) at that volume, before gate closure.
+
+Example: 2026-11-30 17:05, BATT1, SEMIDISPATCHCAP=1,
+TOTALCLEARED 25 MW, SCADAVALUE 50 MW → breach by 25 MW at
+$450/MWh → rebid at 25 MW.
 
 ## What you get
 
 - `battery_bidding.py` — Battery, InverterDispatch, 10 bid bands,
   5-minute simulation for one sample VIC day.
-- `trader_alert.py` — InfoServer cap check, trader alert and rebid.
-- `data/info_server_sample.csv` — sample InfoServer table.
+- `trader_alert.py` — MMS cap check, trader alert and rebid.
+- `data/mms_dispatchload_sample.csv` — sample DISPATCHLOAD.
+- `data/mms_dispatch_unit_scada_sample.csv` — sample SCADA.
+- `data/mms_dispatchprice_sample.csv` — sample DISPATCHPRICE.
+- `docs/mms-data-model.md` — the actual MMS tables, columns and
+  how the alert maps to them.
 - `test_battery_bidding.py` — tests for bands, charge/discharge,
   inverter curtailment, and the full-day simulation.
 - `test_trader_alert.py` — tests for cap breach, OK, and rebid.
