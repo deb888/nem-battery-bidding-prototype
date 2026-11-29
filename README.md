@@ -26,17 +26,33 @@ Full step-by-step concept: [docs/inverter-dispatch.md](docs/inverter-dispatch.md
 
 ```bash
 python3 battery_bidding.py
-python3 -m unittest test_battery_bidding -v
+python3 trader_alert.py
+python3 -m unittest test_battery_bidding test_trader_alert -v
 ```
 
 No dependencies. Python 3.11+.
+
+## Trader alert — InfoServer inverter cap
+
+`trader_alert.py` reads an InfoServer table
+(`data/info_server_sample.csv`) with the expected inverter cap for
+each interval. If actual inverter output is greater than that cap,
+it raises an alert: control the inverter down to the cap and send a
+rebid to the market at the capped volume, before gate closure.
+Equal to the cap is OK, no alert.
+
+Example: interval 204, expected cap 25 MW, actual 50 MW → breach
+by 25 MW at $450/MWh → rebid at 25 MW.
 
 ## What you get
 
 - `battery_bidding.py` — Battery, InverterDispatch, 10 bid bands,
   5-minute simulation for one sample VIC day.
+- `trader_alert.py` — InfoServer cap check, trader alert and rebid.
+- `data/info_server_sample.csv` — sample InfoServer table.
 - `test_battery_bidding.py` — tests for bands, charge/discharge,
   inverter curtailment, and the full-day simulation.
+- `test_trader_alert.py` — tests for cap breach, OK, and rebid.
 - `docs/inverter-dispatch.md` — the concept, step by step, with
   sources and next steps.
 

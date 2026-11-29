@@ -1,0 +1,5 @@
+interval,duid,expected_cap_mw,actual_mw,price_aud_per_mwh
+100,BATT1,50.0,20.0,20.0
+204,BATT1,25.0,50.0,450.0
+205,BATT1,25.0,25.0,450.0
+206,BATT1,40.0,50.0,450.0
